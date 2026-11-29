@@ -1,0 +1,8 @@
+.cache/
+build/
+build-*/
+dist/
+third_party/
+.DS_Store
+*.swp
+*.tmp
