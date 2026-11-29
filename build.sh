@@ -74,7 +74,7 @@ else
   # Linux glibc
   if [[ "${ENABLE_CUDA:-}" == "1" ]] || [[ -z "${ENABLE_CUDA:-}" && -x /usr/local/cuda/bin/nvcc ]]; then
     WITH_CUDA=1
-    CUDA_ARCHS="${CUDA_ARCHS:-61-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual}"
+    CUDA_ARCHS="${CUDA_ARCHS:-75-virtual;80-virtual;86-real;89-real}"
     CMAKE_ARGS+=(
       -DVELDR_ENABLE_CUDA=ON
       "-DCMAKE_CUDA_ARCHITECTURES=${CUDA_ARCHS}"

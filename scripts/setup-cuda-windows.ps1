@@ -49,6 +49,18 @@ try {
 if (-not (Test-Path "$InstallDir\bin\nvcc.exe")) {
     throw "nvcc.exe not found under $InstallDir\bin after installation"
 }
+foreach ($req in @(
+    "lib\x64\cudart.lib",
+    "lib\x64\cublas.lib",
+    "lib\x64\cublasLt.lib",
+    "bin\cudart64_12.dll",
+    "bin\cublas64_12.dll",
+    "bin\cublasLt64_12.dll"
+)) {
+    if (-not (Test-Path (Join-Path $InstallDir $req))) {
+        throw "Required CUDA 12.8 file missing after installation: $req"
+    }
+}
 
 & "$InstallDir\bin\nvcc.exe" --version
 if ($env:GITHUB_PATH) {

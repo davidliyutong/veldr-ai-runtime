@@ -1,7 +1,7 @@
 # Builds, stages, smoke-tests, and zips veldr-ai-runtime for windows-amd64.
 param(
     [switch]$EnableCuda,
-    [string]$CudaArchs = "61-virtual;75-virtual;80-virtual;86-real;89-real;90-virtual",
+    [string]$CudaArchs = "75-virtual;80-virtual;86-real;89-real",
     [string]$CcclVersion = "v3.4.3",
     [switch]$SkipSmokeTest
 )
@@ -29,10 +29,16 @@ $StageDir = "dist\stage\windows-amd64"
 $ReleaseDir = "dist\release"
 New-Item -ItemType Directory -Force -Path $ReleaseDir | Out-Null
 
+$ClCmd = Get-Command cl.exe -ErrorAction Stop
+$ClPath = $ClCmd.Source.Replace('\', '/')
+Write-Host "==> Using MSVC compiler: $ClPath"
+
 $CmakeArgs = @(
     "-S", ".",
     "-B", $BuildDir,
     "-G", "Ninja",
+    "-DCMAKE_C_COMPILER=$ClPath",
+    "-DCMAKE_CXX_COMPILER=$ClPath",
     "-DCMAKE_BUILD_TYPE=Release",
     "-DVELDR_LLAMA_DIR=$Root\third_party\llama.cpp",
     "-DVELDR_SHERPA_LIB_DIR=$Root\third_party\sherpa-onnx-windows-amd64\lib",
@@ -44,8 +50,13 @@ $CmakeArgs = @(
 )
 
 if ($WithCuda) {
+    $CudaRoot = $env:CUDA_PATH.Replace('\', '/')
+    $NvccPath = (Join-Path $env:CUDA_PATH "bin\nvcc.exe").Replace('\', '/')
+    Write-Host "==> Using CUDA Toolkit: $CudaRoot ($NvccPath)"
     $CmakeArgs += @(
         "-DVELDR_ENABLE_CUDA=ON",
+        "-DCUDAToolkit_ROOT=$CudaRoot",
+        "-DCMAKE_CUDA_COMPILER=$NvccPath",
         "-DCMAKE_CUDA_ARCHITECTURES=$CudaArchs",
         "-DCMAKE_CUDA_FLAGS=-allow-unsupported-compiler",
         "-DGGML_CUDA_CCCL_VERSION=$CcclVersion"

@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
