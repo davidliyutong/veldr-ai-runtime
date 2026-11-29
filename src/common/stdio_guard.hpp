@@ -25,17 +25,31 @@ class StdioGuard {
 public:
     StdioGuard() {
 #ifdef _WIN32
-        _setmode(_fileno(stdin), _O_BINARY);
-        _setmode(_fileno(stdout), _O_BINARY);
-        _setmode(_fileno(stderr), _O_BINARY);
         in_fd_ = _fileno(stdin);
-        out_fd_ = _dup(_fileno(stdout));
+        if (in_fd_ >= 0) {
+            _setmode(in_fd_, _O_BINARY);
+        }
+        const int stdout_fd = _fileno(stdout);
+        const int stderr_fd = _fileno(stderr);
+        if (stdout_fd >= 0) {
+            _setmode(stdout_fd, _O_BINARY);
+        }
+        if (stderr_fd >= 0) {
+            _setmode(stderr_fd, _O_BINARY);
+        }
+        out_fd_ = stdout_fd >= 0 ? _dup(stdout_fd) : -1;
         if (out_fd_ >= 0) {
-            _dup2(_fileno(stderr), _fileno(stdout));
+            if (stderr_fd >= 0) {
+                _dup2(stderr_fd, stdout_fd);
+            }
             _setmode(out_fd_, _O_BINARY);
         } else {
-            out_fd_ = _fileno(stdout);
+            out_fd_ = stdout_fd;
         }
+        // Windows UCRT invokes invalid-parameter fastfail (0xC0000409) on
+        // setvbuf(stderr, nullptr, _IOLBF, 0) because size must be >= 2 for
+        // _IOFBF/_IOLBF; use unbuffered stderr on Win32.
+        std::setvbuf(stderr, nullptr, _IONBF, 0);
 #else
         std::signal(SIGPIPE, SIG_IGN);
         in_fd_ = STDIN_FILENO;
@@ -45,8 +59,8 @@ public:
         } else {
             out_fd_ = STDOUT_FILENO;
         }
-#endif
         std::setvbuf(stderr, nullptr, _IOLBF, 0);
+#endif
     }
 
     ~StdioGuard() {

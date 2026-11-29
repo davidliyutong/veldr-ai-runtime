@@ -91,9 +91,10 @@ jobs:
       - name: Build and smoke test
         shell: cmd
         run: |
+          set "VSCMD_START_DIR=%CD%"
           set "VELDR_VS_ROOT="
           if exist "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" set "VELDR_VS_ROOT=C:\Program Files\Microsoft Visual Studio\2022\Enterprise"
-          if not defined VELDR_VS_ROOT for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VELDR_VS_ROOT=%%i"
+          if not defined VELDR_VS_ROOT for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -products * -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VELDR_VS_ROOT=%%i"
           call "%VELDR_VS_ROOT%\VC\Auxiliary\Build\vcvarsall.bat" x64
           where cl.exe
           pwsh -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows.ps1 -EnableCuda
