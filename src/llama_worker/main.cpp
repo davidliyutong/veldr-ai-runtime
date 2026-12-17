@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -327,7 +328,29 @@ struct LoadedSlot {
     llama_model * model = nullptr;
     llama_context * ctx = nullptr;
 
+    // Only completed prompts are reusable. Generated tokens may follow them in sequence 0.
+    std::vector<llama_token> cached_prompt;
+
+    int32_t prepare_prompt(const std::vector<llama_token> & prompt) {
+        auto mem = llama_get_memory(ctx);
+        // Always decode the final token to get fresh logits, even on an exact match.
+        const auto match = std::mismatch(prompt.begin(), prompt.end() - 1,
+                                         cached_prompt.begin(), cached_prompt.end());
+        const auto common = static_cast<int32_t>(match.first - prompt.begin());
+        cached_prompt.clear();
+
+        // Sliding windows can evict the start, and recurrent models may reject partial removal.
+        if (common > 0 && llama_memory_seq_pos_min(mem, 0) == 0 &&
+            llama_memory_seq_pos_max(mem, 0) >= common - 1 &&
+            llama_memory_seq_rm(mem, 0, common, -1)) {
+            return common;
+        }
+        llama_memory_clear(mem, false);
+        return 0;
+    }
+
     void unload() {
+        cached_prompt.clear();
         if (ctx) {
             llama_free(ctx);
             ctx = nullptr;
@@ -867,11 +890,14 @@ private:
         std::string text;
         int32_t input_tokens = 0;
         int32_t output_tokens = 0;
+        int32_t reused_tokens = 0;
+        double prefill_ms = 0;
+        double decode_ms = 0;
     };
 
     GenOutcome run_decode(
         LoadedSlot & slot,
-        const std::vector<llama_token> & prompt_tokens,
+        std::vector<llama_token> prompt_tokens,
         int32_t max_tokens,
         const std::vector<std::string> & stop_strings,
         bool greedy,
@@ -921,20 +947,28 @@ private:
         }
 
         llama_batch_ext * batch = llama_batch_ext_init(slot.ctx);
-        auto cleanup = [&]() {
-            if (batch) llama_batch_ext_free(batch);
-            if (smpl) llama_sampler_free(smpl);
-        };
-
+        using Clock = std::chrono::steady_clock;
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        const auto start = Clock::now();
         {
             std::lock_guard<std::mutex> dlk(decode_mu_);
-            llama_memory_clear(llama_get_memory(slot.ctx), false);
+            out.reused_tokens = slot.prepare_prompt(prompt_tokens);
             llama_set_abort_callback(slot.ctx, abort_callback_fn, &abort_state);
         }
+        auto cleanup = [&]() {
+            {
+                std::lock_guard<std::mutex> dlk(decode_mu_);
+                llama_set_abort_callback(slot.ctx, nullptr, nullptr);
+                // An interrupted prefill may have committed only part of a batch.
+                if (slot.cached_prompt.empty()) llama_memory_clear(llama_get_memory(slot.ctx), false);
+            }
+            llama_batch_ext_free(batch);
+            llama_sampler_free(smpl);
+        };
 
         const int32_t n_prompt = static_cast<int32_t>(prompt_tokens.size());
         const int32_t chunk_cap = std::max<int32_t>(1, slot.n_batch);
-        int32_t n_pos = 0;
+        int32_t n_pos = out.reused_tokens;
 
         // Prompt evaluation in n_batch chunks (yielding decode_mu_ between chunks for fair interleaving + fast cancel).
         while (n_pos < n_prompt) {
@@ -950,9 +984,10 @@ private:
             int32_t rc = 0;
             {
                 std::lock_guard<std::mutex> dlk(decode_mu_);
-                llama_set_abort_callback(slot.ctx, abort_callback_fn, &abort_state);
                 batch_set_tokens(batch, prompt_tokens.data() + n_pos, chunk, n_pos, is_last);
                 rc = llama_process(slot.ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+                // GPU work is asynchronous. Charge the final batch to prefill, not sampling.
+                if (is_last && rc == 0) llama_synchronize(slot.ctx);
             }
             if (req_cancel.load() || shutdown_.load()) {
                 cleanup();
@@ -970,6 +1005,9 @@ private:
             n_pos += chunk;
         }
 
+        const auto prefilled = Clock::now();
+        out.prefill_ms = Milliseconds(prefilled - start).count();
+        slot.cached_prompt = std::move(prompt_tokens);
         out.input_tokens = n_prompt;
         std::string generated;
         int32_t n_gen = 0;
@@ -1019,7 +1057,6 @@ private:
             int32_t rc = 0;
             {
                 std::lock_guard<std::mutex> dlk(decode_mu_);
-                llama_set_abort_callback(slot.ctx, abort_callback_fn, &abort_state);
                 batch_set_tokens(batch, &next_tok, 1, n_pos, true);
                 rc = llama_process(slot.ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
             }
@@ -1039,11 +1076,33 @@ private:
             ++n_pos;
         }
 
+        out.decode_ms = Milliseconds(Clock::now() - prefilled).count();
         cleanup();
         out.ok = true;
         out.text = sanitize_utf8(generated);
         out.output_tokens = n_gen;
         return out;
+    }
+
+    void send_generation(int64_t id, const GenOutcome & res) {
+        if (res.cancelled) {
+            send_error(id, "cancelled", "cancelled");
+        } else if (!res.ok) {
+            send_error(id, res.code, res.message);
+        } else {
+            send_json({
+                { "id", id },
+                { "ok", true },
+                { "text", res.text },
+                { "inputTokens", res.input_tokens },
+                { "outputTokens", res.output_tokens },
+                { "timings", {
+                    { "prefillMs", res.prefill_ms },
+                    { "decodeMs", res.decode_ms },
+                    { "reusedTokens", res.reused_tokens },
+                } },
+            });
+        }
     }
 
     void handle_fim(const FimReq & req) {
@@ -1099,7 +1158,7 @@ private:
 
         const GenOutcome res = run_decode(
             fim_slot_,
-            prompt,
+            std::move(prompt),
             req.max_tokens,
             stops,
             /*greedy=*/true,
@@ -1107,19 +1166,7 @@ private:
             /*gbnf_grammar=*/"",
             *req.cancel
         );
-        if (res.cancelled) {
-            send_error(req.id, "cancelled", "cancelled");
-        } else if (!res.ok) {
-            send_error(req.id, res.code, res.message);
-        } else {
-            send_json({
-                { "id", req.id },
-                { "ok", true },
-                { "text", res.text },
-                { "inputTokens", res.input_tokens },
-                { "outputTokens", res.output_tokens },
-            });
-        }
+        send_generation(req.id, res);
     }
 
     std::string format_chat_prompt(const llama_model * model, const std::string & system, const std::string & user) {
@@ -1192,7 +1239,7 @@ private:
         const std::vector<std::string> stops = { "<|im_end|>", "<|endoftext|>", "<|eot_id|>" };
         const GenOutcome res = run_decode(
             text_slot_,
-            prompt,
+            std::move(prompt),
             req.max_tokens,
             stops,
             /*greedy=*/false,
@@ -1200,19 +1247,7 @@ private:
             gbnf,
             *req.cancel
         );
-        if (res.cancelled) {
-            send_error(req.id, "cancelled", "cancelled");
-        } else if (!res.ok) {
-            send_error(req.id, res.code, res.message);
-        } else {
-            send_json({
-                { "id", req.id },
-                { "ok", true },
-                { "text", res.text },
-                { "inputTokens", res.input_tokens },
-                { "outputTokens", res.output_tokens },
-            });
-        }
+        send_generation(req.id, res);
     }
 
     void run_fim_loop() {
