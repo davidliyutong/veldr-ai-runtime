@@ -40,3 +40,21 @@ python scripts\smoke-test.py dist\stage\windows-amd64
 ```
 
 Release archives and `SHA256SUMS` are written to `dist/release/`. See [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt) for upstream versions and licenses.
+
+## Measuring local code completion
+
+Run the optional benchmark with a Qwen2.5-Coder base GGUF. For DeepSeek-Coder 1.3B or Yi-Coder 1.5B base models, pass `--format deepseek` or `--format yi` to select their FIM markers. It replays Python, TypeScript and Go edits, checks prompt reuse and reloads, and prints additional Python completions for review with `--examples`.
+
+```bash
+python3 scripts/bench-fim.py dist/stage/darwin-arm64/veldr-llama-worker /path/to/coder.gguf --examples
+```
+
+Use `--baseline` with an older worker to skip timing and cache assertions. The median covers four single-character edits per language and excludes each initial prompt. Wall time includes JSONL transport and tokenization.
+
+Successful `fim` and `generate` responses retain the full `inputTokens` count and add `timings`:
+
+- `reusedTokens` counts prompt tokens served from the slot's previous KV cache. Even an identical prompt re-evaluates its final token for fresh logits.
+- `prefillMs` covers cache preparation and evaluation of the remaining prompt.
+- `decodeMs` covers sampling and token generation.
+
+Both durations measure elapsed time within the decode loop, including contention for the backend. They exclude request queueing and tokenization. Editing near the start or sliding the context window can reduce reuse. Unsupported partial cache removal falls back to full evaluation.
